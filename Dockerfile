@@ -1,6 +1,6 @@
 FROM mcr.microsoft.com/dotnet/sdk:8.0 AS build
 RUN apt-get update \
-	&& apt-get install -y --no-install-recommends build-essential \
+	&& apt-get install -y --no-install-recommends build-essential cmake \
 	&& rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
