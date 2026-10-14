@@ -152,7 +152,8 @@ namespace Peach.LLM.Validations.Fixer
 				var attr = method.GetCustomAttribute<FixerTestAttribute>();
 				var name = attr == null ? method.Name : attr.Name;
 				var logFileName = SanitizeFileName(name) + ".log";
-				var logFilePath = Path.Combine("/logs", logFileName);
+				var logDirectory = Environment.GetEnvironmentVariable("PEACH_LOG_DIR") ?? "/logs";
+				var logFilePath = Path.Combine(logDirectory, logFileName);
 
 				SetLogFileName(logFileName);
 				Logger.Info($"Running fixer test: {name}");
@@ -175,6 +176,7 @@ namespace Peach.LLM.Validations.Fixer
 			}
 
 			var passedCount = results.Count(r => r.Passed);
+			SetLogFileName("fixer.log");
 			Logger.Info($"[{(passedCount == results.Count ? "PASS" : "FAIL")}] {passedCount:000}/{results.Count:000} tests passed.");
 
 			return results

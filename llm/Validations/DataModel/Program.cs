@@ -126,7 +126,8 @@ namespace Peach.LLM.Validations.DataModel
             {
                 Console.WriteLine(
                     $"[{_count:000}/{_total:000}][PASS] {name}");
-                File.Delete("/logs/" + name + ".log");
+                var logDirectory = Environment.GetEnvironmentVariable("PEACH_LOG_DIR") ?? "/logs";
+                File.Delete(Path.Combine(logDirectory, name + ".log"));
                 _passed++;
             }
         }
