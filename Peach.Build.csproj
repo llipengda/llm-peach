@@ -24,6 +24,7 @@
     <ProjectReference Include="pro/Test/Apps/CrashTestDummy/CrashTestDummy.csproj" />
     <ProjectReference Include="pro/Test/OS/Linux/Peach.Pro.Test.OS.Linux.csproj" />
     <ProjectReference Include="llm/Core/Peach.LLM.csproj" />
+    <ProjectReference Include="llm/Test/Peach.LLM.Test.csproj" />
     <ProjectReference Include="llm/Validations/Common/Peach.LLM.Validations.Common.csproj" />
     <ProjectReference Include="llm/Validations/DataModel/Peach.LLM.Validations.DataModel.csproj" />
     <ProjectReference Include="llm/Validations/Mutator/Peach.LLM.Validations.Mutator.csproj" />
@@ -38,6 +39,7 @@
   <!-- Keep one command-line test entry point for all test assemblies. -->
   <ItemGroup>
     <PeachTestProject Include="core/Test/Peach.Core.Test.csproj" />
+    <PeachTestProject Include="llm/Test/Peach.LLM.Test.csproj" />
     <PeachTestProject Include="pro/Test/Core/Peach.Pro.Test.csproj" />
     <PeachTestProject Include="pro/Test/OS/Linux/Peach.Pro.Test.OS.Linux.csproj" />
   </ItemGroup>

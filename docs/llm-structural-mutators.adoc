@@ -1,0 +1,133 @@
+= LLM Structural Mutator Bases
+
+`Peach.LLM.Core.Mutators` provides three abstract subclasses of `LLMMutator`
+for protocol-independent structural mutations. Concrete generated classes
+provide their constructor, `[Mutator("name")]` attribute, and static
+`supportedDataElement(DataElement obj)` predicate. The abstract SDK classes
+are not registered as standalone mutators.
+
+[cols="1,3,2",options="header"]
+|===
+|Base |Behavior |Extension points
+|`LLMAddMutator`
+|Activate a missing conditional Optional, select a nonempty optional Choice
+branch, or add one prototype clone to a zero-count optional Array.
+|`InitializeAddedContent`; conditional Optional also requires `UpdatePresenceSource`
+|`LLMRemoveMutator`
+|Hide a conditional Optional, select the empty optional Choice branch, or
+remove every item from an optional Array while preserving its wrapper.
+|Conditional Optional requires `UpdatePresenceSource`
+|`LLMRepeatMutator`
+|Deep-clone existing serialized Array entries and append independently named copies.
+|None; 1–5 extra copies with weights 50/25/15/7/3
+|===
+
+== Generated subclass
+
+[source,csharp]
+----
+using Peach.Core;
+using Peach.Core.Dom;
+using Peach.LLM.Core;
+using Peach.LLM.Core.Mutators;
+
+namespace Peach.LLM.Generated.Mutators.DEMO.Packet
+{
+    [Mutator("DemoAddItems")]
+    public partial class DemoAddItems : LLMAddMutator
+    {
+        public DemoAddItems(DataElement obj) : base(obj) { }
+
+        // Example: Root.items is an Array of 8-bit Numbers.
+        protected override void InitializeAddedContent(DataElement content)
+        {
+            content.MutatedValue = new Variant(Next(256));
+        }
+
+        public new static bool supportedDataElement(DataElement obj)
+        {
+            return obj.MatchesPath(@"Root.items")
+                && LLMAddMutator.CanApply(obj);
+        }
+    }
+}
+----
+
+`supportedDataElement` is static, so each concrete protocol class declares its
+own path predicate and combines it with the base's `CanApply`. Select the
+Optional or Array wrapper to keep absent content and empty lists reachable.
+The constructor does not cache the selected element: Peach passes a cloned
+runtime target to `randomMutation`.
+
+Add and Remove accept an optional constructor argument `emptyBranchName`,
+defaulting to `"empty"`. Supply the same argument to `CanApply` when the DSL
+has renamed its empty Choice branch. That branch must be an ordinary empty
+Block. Arrays require `minOccurs == 0` for Add and Remove; Repeat supports
+fixed-count arrays as well. Only the target wrapper's `isMutable` and `isToken`
+are tested, so immutable contents can participate in structural operations.
+
+== Protocol extensions
+
+The structural `PerformMutation` overrides are sealed. Concrete classes implement these hooks in their semantic partial declarations:
+
+* `protected abstract void InitializeAddedContent(DataElement content)`:
+  initialize the attached runtime Choice branch, Array item, or conditional
+  Optional wrapper. Prototype definitions are not passed to this hook.
+* `protected override partial void UpdatePresenceSource(Peach.LLM.Core.Dom.Optional optional, bool exists)`:
+  synchronize a conditional Optional's source field with the requested presence,
+  preserving unrelated source bits. The framework emits a required partial
+  declaration only for conditional Optional Add/Remove classes; missing the
+  semantic implementation fails compilation. The SDK hook remains virtual to
+  support Choice/Array subclasses without this method. Do not generate it for
+  Choice or Array targets.
+
+Repeat adds 1–5 copies using the mutation strategy's random context, with
+probabilities 50%, 25%, 15%, 7% and 3%. There is no repetition-count override.
+
+Conditional Optional hooks run before cache invalidation and the final
+`Exists` assignment. This order preserves removal after a successfully cracked
+Optional, whose invalidation handler can otherwise restore its presence.
+
+Mutation counts do not enforce `maxOccurs` or protocol-level constraints.
+Generated selectors and extension hooks can impose a protocol policy.
+Increasing a fixed-count array or changing presence without its source can
+therefore produce an intentional re-cracking failure. The existing
+`LLMMutator` random helpers and mutation modes are unchanged.
+
+== Array and Choice behavior
+
+Choice operations use `SelectElement`, keeping the wrapper and cloning the
+selected prototype. Array removal uses `RemoveAt` to clean up parent links and
+relation bindings; it retains `OriginalElement` for future Add mutations.
+Array operations synchronize serialized count overrides with the modified
+physical children. Added entries receive unique `arrayName_<ASCII index>`
+names, including when existing indices contain gaps.
+
+`CanApply` may expand an Array's initial `occurs` value while inspecting its
+logical count. Add replaces hidden physical items when the logical count is
+zero. Repeat uses only visible real items and rejects a count override that
+serializes virtual byte copies beyond the physical child count, since those
+bytes cannot reliably be reconstructed as DataElements through the public API.
+
+== Build and verification
+
+Rebuild `Peach.LLM.dll` before using these bases in a framework SDK directory
+or Docker image. The base implementations use C# 12 syntax, including property
+patterns, switch expressions, file-scoped namespaces, and collection
+expressions. Build them through the maintained .NET 8/.NET 10 SDK projects,
+which use each target framework's default language version.
+
+The framework compiles generated protocol classes with C# 12 for its .NET 8
+backend, or C# 7.2 for Mono mcs on the legacy backend. That legacy setting
+applies to generated protocol code; these SDK implementation sources require
+the modern compiler. Code must use APIs available in the chosen runtime and
+referenced SDK assemblies.
+
+[source,shell]
+----
+dotnet test llm/Test/Peach.LLM.Test.csproj --configuration Release
+----
+
+`StructuralMutatorTests` exercises Optional/Choice/Array byte output, cached
+values, parsed Optional removal, source and initialization hooks, runtime
+clone independence, canonical names, fixed contents, and count overrides.

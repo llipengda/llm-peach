@@ -115,6 +115,7 @@ such as GDB require those tools to be installed in a derived image.
 [source,shell]
 ----
 dotnet test core/Test/Peach.Core.Test.csproj --configuration Release
+dotnet test llm/Test/Peach.LLM.Test.csproj --configuration Release
 dotnet test pro/Test/Core/Peach.Pro.Test.csproj --configuration Release
 ----
 
