@@ -14,6 +14,131 @@ namespace Peach.LLM.Test
     public class ExtensionsTests
     {
         private enum PacketKind : ushort { Data = 42 }
+        private enum WidePacketKind : ulong { Maximum = ulong.MaxValue }
+
+        [TestCase(true, new byte[] { 0x34, 0x12 })]
+        [TestCase(false, new byte[] { 0x12, 0x34 })]
+        public void SetValueSwitchesBetweenRawEncodingAndNumbers(bool littleEndian, byte[] encoded)
+        {
+            var number = new Number("value") { length = 16, LittleEndian = littleEndian };
+            var model = new DataModel("Root");
+            model.Add(number);
+            var overrides = MutateOverride.Relations | MutateOverride.Fixup | MutateOverride.TypeConstraints;
+            number.mutationFlags = overrides;
+
+            for (var iteration = 0; iteration < 3; ++iteration)
+            {
+                // Raw data deliberately bypasses the Number's normal two-byte width.
+                number.SetValue(new BitStream(new byte[] { 0xff }));
+                Assert.That(model.Bytes(), Is.EqualTo(new byte[] { 0xff }));
+                Assert.That(number.mutationFlags, Is.EqualTo(overrides | MutateOverride.TypeTransform));
+
+                number.SetValue(0x1234UL);
+                Assert.That(number.mutationFlags, Is.EqualTo(overrides));
+                Assert.That(model.Bytes(), Is.EqualTo(encoded));
+            }
+        }
+
+        [Test]
+        public void SetValueSwitchesBetweenRawBytesAndEncodedText()
+        {
+            var text = new DomString("text") { stringType = StringType.utf8 };
+            text.mutationFlags = MutateOverride.Transformer;
+            text.SetValue(new byte[] { 0xff, 0x00 });
+            Assert.That(TestSupport.ReadBytes(text.Value), Is.EqualTo(new byte[] { 0xff, 0x00 }));
+            Assert.That(text.mutationFlags, Is.EqualTo(MutateOverride.Transformer | MutateOverride.TypeTransform));
+
+            text.SetValue("桃");
+            Assert.That(text.mutationFlags, Is.EqualTo(MutateOverride.Transformer));
+            Assert.That(TestSupport.ReadBytes(text.Value), Is.EqualTo(new byte[] { 0xe6, 0xa1, 0x83 }));
+            text.SetValue('A');
+            Assert.That(TestSupport.ReadBytes(text.Value), Is.EqualTo(new byte[] { 65 }));
+        }
+
+        [Test]
+        public void SetValueTreatsBoxedStreamsAndBytesAsRawEncoding()
+        {
+            var model = TestSupport.ParseModel("<Flags name='flags' size='8'>" +
+                "<Flag name='value' position='0' size='8'/></Flags>");
+            object bytes = new byte[] { 0xa5 };
+            model[0].SetValue(bytes);
+            Assert.That(model.Bytes(), Is.EqualTo(new byte[] { 0xa5 }));
+
+            BitwiseStream stream = new BitStream(new byte[] { 0x5a });
+            model[0].SetValue(stream);
+            Assert.That(model.Bytes(), Is.EqualTo(new byte[] { 0x5a }));
+            Assert.That((BitwiseStream)model[0].MutatedValue, Is.SameAs(stream));
+
+            var blob = new Blob("payload");
+            blob.SetValue(System.Array.Empty<byte>());
+            Assert.That(blob.Bytes(), Is.Empty);
+        }
+
+        [Test]
+        public void SetValueWrapsIntegralValuesWithoutLosingRange()
+        {
+            var number = new Number("value") { length = 64 };
+            object[] values = { (sbyte)-1, (byte)255, (short)-2, ushort.MaxValue,
+                -3, uint.MaxValue, long.MinValue, ulong.MaxValue, WidePacketKind.Maximum };
+            string[] expected = { "-1", "255", "-2", "65535", "-3", "4294967295",
+                "-9223372036854775808", "18446744073709551615", "18446744073709551615" };
+            for (var i = 0; i < values.Length; ++i)
+            {
+                number.SetValue(values[i]);
+                Assert.That(number.MutatedValue.ToString(), Is.EqualTo(expected[i]));
+            }
+            number.SetValue(ulong.MaxValue);
+            Assert.That(number.Bytes(), Is.EqualTo(new byte[] { 255, 255, 255, 255, 255, 255, 255, 255 }));
+            number.SetValue(PacketKind.Data);
+            Assert.That(number.Get<int>(), Is.EqualTo(42));
+            int? nullable = 23;
+            number.SetValue(nullable);
+            Assert.That(number.Get<int>(), Is.EqualTo(23));
+        }
+
+        [Test]
+        public void SetValueWrapsBooleanAndFloatingPointValues()
+        {
+            var number = new Number("value");
+            number.SetValue(true);
+            Assert.That((bool)number.MutatedValue, Is.True);
+            number.SetValue(1.25f);
+            Assert.That((double)number.MutatedValue, Is.EqualTo(1.25));
+            number.SetValue(-2.5);
+            Assert.That((double)number.MutatedValue, Is.EqualTo(-2.5));
+        }
+
+        [Test]
+        public void SetValuePreservesRelationsUnlessExplicitlyOverridden()
+        {
+            var model = TestSupport.ParseModel("<Number name='size' size='8'>" +
+                "<Relation type='size' of='payload'/></Number><Blob name='payload' value='AB'/>");
+            model[0].SetValue(new byte[] { 0xff });
+            Assert.That(model.Bytes(), Is.EqualTo(new byte[] { 255, 65, 66 }));
+            model[0].SetValue(9);
+            Assert.That(model.Bytes(), Is.EqualTo(new byte[] { 2, 65, 66 }));
+            model[0].mutationFlags |= MutateOverride.Relations;
+            model[0].SetValue(9);
+            Assert.That(model.Bytes(), Is.EqualTo(new byte[] { 9, 65, 66 }));
+        }
+
+        [Test]
+        public void SetValueRejectsNullAndUnsupportedInputsWithoutChangingTheElement()
+        {
+            var number = new Number("value");
+            number.SetValue(new byte[] { 0xff });
+            var previous = number.MutatedValue;
+            var flags = number.mutationFlags;
+            Assert.Throws<ArgumentNullException>(() => ((DataElement)null).SetValue(1));
+            Assert.Throws<ArgumentNullException>(() => number.SetValue<string>(null));
+            Assert.Throws<ArgumentNullException>(() => number.SetValue<int?>(null));
+            Assert.Throws<NotSupportedException>(() => number.SetValue(DateTime.MinValue));
+            // Variant has no decimal representation; do not silently round to double.
+            Assert.Throws<NotSupportedException>(() => number.SetValue(decimal.MaxValue));
+            Assert.That(number.MutatedValue, Is.SameAs(previous));
+            Assert.That(number.mutationFlags, Is.EqualTo(flags));
+            Assert.That(number.Bytes(), Is.EqualTo(new byte[] { 255 }));
+        }
 
         private static Number WithValue(Variant value, bool littleEndian = true)
         {
@@ -211,6 +336,32 @@ namespace Peach.LLM.Test
             var model = TestSupport.ParseModel("<Number size='8' value='1'/><String value='AB'/>");
             Assert.That(model.Bytes(), Is.EqualTo(new byte[] { 1, 65, 66 }));
             Assert.That(model[1].Bytes(), Is.EqualTo(new byte[] { 65, 66 }));
+        }
+
+        [Test]
+        public void MatchesPathRequiresOptionalAncestorsButAllowsAbsentTarget()
+        {
+            var model = new DataModel("Root");
+            var outer = new Peach.LLM.Core.Dom.Optional("outer");
+            var inner = new Peach.LLM.Core.Dom.Optional("inner");
+            var value = new Number("value");
+            model.Add(outer);
+            outer.Add(inner);
+            inner.Add(value);
+
+            outer.Exists = false;
+            inner.Exists = true;
+            Assert.That(outer.MatchesPath("Root.outer"), Is.True);
+            Assert.That(inner.MatchesPath("Root.outer.inner"), Is.False);
+            Assert.That(value.MatchesPath("Root.outer.inner.value"), Is.False);
+
+            outer.Exists = true;
+            inner.Exists = false;
+            Assert.That(inner.MatchesPath("Root.outer.inner"), Is.True);
+            Assert.That(value.MatchesPath("Root.outer.inner.value"), Is.False);
+
+            inner.Exists = true;
+            Assert.That(value.MatchesPath("Root.outer.inner.value"), Is.True);
         }
 
         [Test]

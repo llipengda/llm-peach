@@ -204,7 +204,31 @@ namespace Peach.LLM.Core.MutationStrategies
 
 			return true;
 		}
+		// Number.SanitizeStream reports malformed numeric encodings as PeachException.
+		// Keep this narrow so unrelated configuration and runtime errors still surface.
+		private static bool IsInvalidNumberLength(Exception ex)
+		{
+			return ex is PeachException &&
+				ex.Message.StartsWith("Error, Number '", StringComparison.Ordinal) &&
+				ex.Message.Contains(" value has an incorrect length for a ") &&
+				ex.Message.Contains(" number, expected ");
+		}
+
 		protected override void MutateDataModel(Action action)
+		{
+			try
+			{
+				MutateDataModelCore(action);
+			}
+			catch (PeachException ex) when (TwoPhaseMutation && IsInvalidNumberLength(ex))
+			{
+				logger.Warn("TwoPhaseRandomStrategy: Skipping iteration {0} for action {1}: {2}",
+					Iteration, action.Name, ex.Message);
+				throw new SoftException(ex);
+			}
+		}
+
+		private void MutateDataModelCore(Action action)
 		{
 			// MutateDataModel should only be called after ParseDataModel
 			Debug.Assert(Iteration > 0);
@@ -303,7 +327,7 @@ namespace Peach.LLM.Core.MutationStrategies
 							var _ = firstData.dataModel.Value;
 							SendOutputMessage(action, firstData, "Phase 1 (LLM)");
 						}
-						catch (Exception ex)
+						catch (Exception ex) when (!IsInvalidNumberLength(ex))
 						{
 							// 异常捕获：避免单个数据模型异常导致整体流程中断
 							logger.Error(ex, "MutateDataModel: Phase 1 (LLM) - Failed to process data model for action {0}", action.Name);
@@ -561,7 +585,7 @@ namespace Peach.LLM.Core.MutationStrategies
 						RecordMutation(instanceName, item.ElementName, mutator.Name);
 						hasMutations = true;
 					}
-					catch (Exception ex)
+					catch (Exception ex) when (!IsInvalidNumberLength(ex))
 					{
 						// If mutation fails (e.g., type mismatch after previous mutation),
 						// log warning and break out of loop
@@ -671,7 +695,7 @@ namespace Peach.LLM.Core.MutationStrategies
 				// }
 				publisher.close();
 			}
-			catch (Exception ex)
+			catch (Exception ex) when (!IsInvalidNumberLength(ex))
 			{
 				// Check if the error is due to client not being initialized (connection closed by async operation)
 				// This can happen if async read operation detected connection close between Phase 1 and Phase 2
@@ -701,7 +725,7 @@ namespace Peach.LLM.Core.MutationStrategies
 						}
 						return;
 					}
-					catch (Exception retryEx)
+					catch (Exception retryEx) when (!IsInvalidNumberLength(retryEx))
 					{
 						// If retry also fails, log and continue (final data will still be sent by normal Action output)
 						logger.Warn("SendOutputMessage: Retry also failed for {0}: {1}. The final data will still be sent by the normal Action output.",

@@ -7,11 +7,32 @@ namespace Peach.LLM.Core.Mutators
 {
     public abstract class LLMMutator : Mutator
     {
+        private DataElement currentElement;
+
         public LLMMutator(DataElement obj) : base(obj) { }
 
         public override uint mutation { get; set; } = 1;
 
         public override int count => 1;
+
+        /// <summary>
+        /// Finds a rooted DSL path or a ./ or ../ path relative to the current obj.
+        /// Array [] segments bind to obj's enclosing items when possible; otherwise
+        /// a unique match is required. Concrete expanded paths are also supported.
+        /// Missing nodes return null; invalid or ambiguous paths throw.
+        /// This is structural access: absent Optional contents can be initialized,
+        /// but unselected Choice branches and Array prototypes are not searched.
+        /// </summary>
+        public DataElement Find(DataElement obj, string path) => DslPath.Find(obj, path);
+
+        /// <summary>
+        /// Finds a rooted or explicit relative DSL path using the current mutation's
+        /// element and array-item context. Available during PerformMutation and its hooks.
+        /// The binding is restored when the mutation returns or throws.
+        /// </summary>
+        public DataElement Find(string path) => Find(
+            currentElement ?? throw new InvalidOperationException(
+                "Find(path) requires an active mutation. Use Find(obj, path) outside mutation hooks."), path);
 
         public int PickWeighted(int[] weights)
         {
@@ -47,7 +68,16 @@ namespace Peach.LLM.Core.Mutators
 
         public override void randomMutation(DataElement obj)
         {
-            PerformMutation(obj);
+            var previous = currentElement;
+            currentElement = obj;
+            try
+            {
+                PerformMutation(obj);
+            }
+            finally
+            {
+                currentElement = previous;
+            }
         }
 
         protected virtual void PerformMutation(DataElement obj)

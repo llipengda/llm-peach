@@ -11,6 +11,7 @@ using System.IO;
 using System.Reflection;
 using System.Text;
 using System.Threading.Tasks;
+using System.Threading;
 using System.Diagnostics;
 using Peach.LLM.Core.Mutators;
 using NLog;
@@ -38,7 +39,8 @@ namespace Peach.LLM.Validations.Mutator
         {
             Pass,
             Fail,
-            Error
+            Error,
+            Unchanged
         }
 
         class TestLogInfo
@@ -104,6 +106,8 @@ namespace Peach.LLM.Validations.Mutator
 
         static ConcurrentDictionary<string, ConcurrentBag<TestLogInfo>> errorLogs = new ConcurrentDictionary<string, ConcurrentBag<TestLogInfo>>();
 
+        static ConcurrentDictionary<string, ConcurrentBag<TestLogInfo>> unchangedLogs = new ConcurrentDictionary<string, ConcurrentBag<TestLogInfo>>();
+
         static Dictionary<string, int> mutatorTestCounts = new Dictionary<string, int>();
 
         static readonly List<TestInfo> tests = new List<TestInfo>();
@@ -155,25 +159,19 @@ namespace Peach.LLM.Validations.Mutator
                 mutators.RemoveAll(m => !filters.Contains(m.Name));
             }
 
-            Console.WriteLine($"Found {mutators.Count} mutators to test.");
-
             if (!Directory.Exists(dataFileFolder))
             {
                 Console.WriteLine($"Data file folder does not exist: {dataFileFolder}");
                 return;
             }
             var dataFiles = Directory.GetFiles(dataFileFolder);
-            Console.WriteLine($"Found {dataFiles.Length} data files to test.");
-
-            Console.WriteLine($"Testing with {Environment.ProcessorCount} cpu cores");
+            Console.WriteLine("Mutator Test Results:");
 
             foreach (var dataFile in dataFiles)
             {
-                Console.WriteLine($"Testing data file: {dataFile}");
                 TestSingleFile(dataFile);
                 if (mutators.Count <= mutatorTestCounts.Count)
                 {
-                    Console.WriteLine("All mutators have reached the test limit. Ending tests.");
                     break;
                 }
             }
@@ -188,8 +186,6 @@ namespace Peach.LLM.Validations.Mutator
             try
             {
                 root = ParseData(pitFilePath, dataFilePath, dataModelName);
-                Console.WriteLine($"Root Element Name: {root?.Name}");
-                Console.WriteLine($"Data Length: {root?.Value.Length}");
             }
             catch (Exception ex)
             {
@@ -226,8 +222,6 @@ namespace Peach.LLM.Validations.Mutator
                 }
             }
 
-            Console.WriteLine($"Found {tests.Count} tests to run in file {dataFilePath}.");
-
             Test(root);
 
             tests.Clear();
@@ -253,24 +247,32 @@ namespace Peach.LLM.Validations.Mutator
             ObjectCopier.Clone(originalDataModel);
 
             int totalWork = tests.Count * testIterations;
-            var logInterval = Math.Max(1, totalWork / 40); // ~40 progress lines regardless of scale
+            var completed = new int[tests.Count];
 
             Parallel.For(0, totalWork, new ParallelOptions { MaxDegreeOfParallelism = Environment.ProcessorCount }, globalIdx =>
             {
                 int testIdx = globalIdx / testIterations;
                 int iter = globalIdx % testIterations + 1; // 1-based iteration number
                 var test = tests[testIdx];
-
-                if (globalIdx % logInterval == 0)
-                {
-                    lock (consoleLock)
-                    {
-                        WriteColored($"TESTING [{testIdx + 1:000}/{tests.Count:000}][{iter:000}/{testIterations}] {test.MutatorType.Name} on {test.Element.fullName}\n", ConsoleColor.Yellow);
-                    }
-                }
-
                 RunSingleIteration(test, iter, root);
+                if (Interlocked.Increment(ref completed[testIdx]) == testIterations)
+                    PrintResult(test);
             });
+        }
+
+        static void PrintResult(TestInfo test)
+        {
+            var results = testResults[test];
+            int passed = results.Count(result => result == TestResult.Pass);
+            int failed = results.Count(result => result == TestResult.Fail);
+            int errors = results.Count(result => result == TestResult.Error);
+            int unchanged = results.Count(result => result == TestResult.Unchanged);
+            bool success = errors == 0 && passed > 0;
+            lock (consoleLock)
+            {
+                WriteColored(success ? "[P]" : "[N]", success ? ConsoleColor.Green : ConsoleColor.Red);
+                Console.WriteLine($" {test.MutatorType.Name} TOTAL={results.Count} PASS={passed} FAIL={failed} ERROR={errors} UNCHANGED={unchanged}");
+            }
         }
 
         static void RunSingleIteration(TestInfo test, int iteration, DataElement root)
@@ -297,8 +299,13 @@ namespace Peach.LLM.Validations.Mutator
             }
             mutator.context = new MockStrategy();
             BitwiseStream v;
+            byte[] originalBytes;
+            long originalLengthBits;
             try
             {
+                var originalValue = rootClone.Value;
+                originalLengthBits = originalValue.LengthBits;
+                originalBytes = ReadSerializedBytes(originalValue);
                 mutator.randomMutation(elem);
                 v = rootClone.Value;
             }
@@ -317,13 +324,27 @@ namespace Peach.LLM.Validations.Mutator
                 testResultList.Add(TestResult.Error);
                 return;
             }
-            var dataCracker = new DataCracker();
             try
             {
                 var dataModelClone = ObjectCopier.Clone(originalDataModel);
                 dataModelClone.dom = dom;
-                dataCracker.CrackData(dataModelClone, new BitStream(v));
-                testResultList.Add(TestResult.Pass);
+                CrackFully(dataModelClone, v);
+                if (v.LengthBits == originalLengthBits && originalBytes.SequenceEqual(ReadSerializedBytes(v)))
+                {
+                    var logs = unchangedLogs.GetOrAdd(test.MutatorType.Name, _ => new ConcurrentBag<TestLogInfo>());
+                    logs.Add(new TestLogInfo
+                    {
+                        DataFile = test.DataFile,
+                        ElementFullName = test.Element.fullName,
+                        Iteration = iteration,
+                        Message = "Serialized packet is unchanged after mutation."
+                    });
+                    testResultList.Add(TestResult.Unchanged);
+                }
+                else
+                {
+                    testResultList.Add(TestResult.Pass);
+                }
             }
             catch (Exception ex)
             {
@@ -341,51 +362,63 @@ namespace Peach.LLM.Validations.Mutator
             }
         }
 
+        static byte[] ReadSerializedBytes(BitwiseStream value)
+        {
+            var position = value.PositionBits;
+            try
+            {
+                value.SeekBits(0, SeekOrigin.Begin);
+                using var buffer = new MemoryStream();
+                value.CopyTo(buffer);
+                return buffer.ToArray();
+            }
+            finally
+            {
+                value.SeekBits(position, SeekOrigin.Begin);
+            }
+        }
+
+        // Use the same complete-consumption rule in validation and replay.
+        static void CrackFully(DM model, BitwiseStream value)
+        {
+            var position = value.PositionBits;
+            using var input = new BitStream();
+            try
+            {
+                value.SeekBits(0, SeekOrigin.Begin);
+                value.CopyTo(input);
+            }
+            finally
+            {
+                value.SeekBits(position, SeekOrigin.Begin);
+            }
+            input.SeekBits(0, SeekOrigin.Begin);
+            new DataCracker().CrackData(model, input);
+            if (input.PositionBits != input.LengthBits)
+            {
+                var remaining = input.LengthBits - input.PositionBits;
+                throw new InvalidDataException(
+                    $"Re-crack did not consume the entire packet: {remaining} bits remain "
+                    + $"({remaining / 8} whole bytes); consumed {input.PositionBits}/{input.LengthBits} bits.");
+            }
+        }
+
         static void ShowResults()
         {
-            ReplayFailuresAndErrors();
-            WriteFailureAndErrorLogs();
-
-            Console.WriteLine("Mutator Test Results:");
-            var res = testResults.GroupBy(kvp => kvp.Key.MutatorType.Name).Select(g => new
-            {
-                Mutator = g.Key,
-                Pass = g.Sum(kvp => kvp.Value.Count(r => r == TestResult.Pass)),
-                Fail = g.Sum(kvp => kvp.Value.Count(r => r == TestResult.Fail)),
-                Error = g.Sum(kvp => kvp.Value.Count(r => r == TestResult.Error)),
-                Total = g.Sum(kvp => kvp.Value.Count()),
-                Status = g.Any(kvp => kvp.Value.Any(r => r == TestResult.Error)) ? "ERROR" : (g.All(kvp => kvp.Value.All(r => r == TestResult.Pass)) ? "PASS" : "FAIL")
-            }).ToDictionary(x => x.Mutator, x => x);
+            ReplayIssues();
+            WriteIssueLogs();
 
             foreach (var t in mutators)
             {
-                if (res.TryGetValue(t.Name, out var r))
+                if (!mutatorTestCounts.ContainsKey(t.FullName))
                 {
-                    if (r.Status == "PASS")
-                    {
-                        WriteColored($"[PASS][{r.Pass:000}/{r.Total:000}]", ConsoleColor.Green);
-                        Console.WriteLine($" {t.Name}");
-                    }
-                    else if (r.Status == "FAIL")
-                    {
-                        WriteColored($"[FAIL][{r.Pass:000}/{r.Total:000}]", ConsoleColor.Red);
-                        Console.WriteLine($" {t.Name}");
-                    }
-                    else
-                    {
-                        WriteColored($"[ERROR]", ConsoleColor.Magenta);
-                        Console.WriteLine($" {t.Name}");
-                    }
-                }
-                else
-                {
-                    WriteColored($"[SKIP][000/000]", ConsoleColor.Blue);
+                    WriteColored("[-]", ConsoleColor.Blue);
                     Console.WriteLine($" {t.Name}");
                 }
             }
         }
 
-        static void WriteFailureAndErrorLogs()
+        static void WriteIssueLogs()
         {
             foreach (var mutator in mutators)
             {
@@ -393,6 +426,7 @@ namespace Peach.LLM.Validations.Mutator
                 var safeMutatorName = SanitizeFileName(mutatorName);
                 var failFilePath = Path.Combine("fail", $"{safeMutatorName}.log");
                 var errorFilePath = Path.Combine("error", $"{safeMutatorName}.log");
+                var unchangedFilePath = Path.Combine("unchanged", $"{safeMutatorName}.log");
 
                 if (failLogs.TryGetValue(mutatorName, out var failEntries) && failEntries.Count > 0)
                 {
@@ -412,6 +446,16 @@ namespace Peach.LLM.Validations.Mutator
                 else if (File.Exists(errorFilePath))
                 {
                     File.Delete(errorFilePath);
+                }
+
+                if (unchangedLogs.TryGetValue(mutatorName, out var unchangedEntries) && unchangedEntries.Count > 0)
+                {
+                    replayResults.TryGetValue(GetReplayKey(mutatorName, "UNCHANGED"), out var unchangedReplayResult);
+                    WriteLogFileWithNLog(unchangedFilePath, FormatLogContent(mutatorName, "UNCHANGED", unchangedEntries, unchangedReplayResult));
+                }
+                else if (File.Exists(unchangedFilePath))
+                {
+                    File.Delete(unchangedFilePath);
                 }
             }
 
@@ -489,13 +533,23 @@ namespace Peach.LLM.Validations.Mutator
                 sb.AppendLine(new string('=', 80));
             }
 
+            foreach (var entry in entries.OrderBy(e => e.DataFile, StringComparer.Ordinal)
+                .ThenBy(e => e.ElementFullName, StringComparer.Ordinal).ThenBy(e => e.Iteration))
+            {
+                sb.AppendLine($"DataFile: {entry.DataFile}");
+                sb.AppendLine($"Element: {entry.ElementFullName}");
+                sb.AppendLine($"Iteration: {entry.Iteration}");
+                sb.AppendLine($"Message: {entry.Message}");
+                if (!string.IsNullOrEmpty(entry.StackTrace))
+                    sb.AppendLine(entry.StackTrace);
+                sb.AppendLine();
+            }
+
             return sb.ToString();
         }
 
-        static void ReplayFailuresAndErrors()
+        static void ReplayIssues()
         {
-            Console.WriteLine("Replaying failures and errors...");
-
             replayResults.Clear();
 
             // Ensure dom / originalDataModel are loaded (lazy, once)
@@ -531,10 +585,19 @@ namespace Peach.LLM.Validations.Mutator
                     replayItems.Add(new ReplayItem { MutatorName = kvp.Key, ExpectedStatus = "ERROR", Sample = sample });
             }
 
+            foreach (var kvp in unchangedLogs)
+            {
+                var sample = kvp.Value
+                    .OrderBy(e => e.DataFile, StringComparer.Ordinal)
+                    .ThenBy(e => e.ElementFullName, StringComparer.Ordinal)
+                    .ThenBy(e => e.Iteration)
+                    .FirstOrDefault();
+                if (sample != null)
+                    replayItems.Add(new ReplayItem { MutatorName = kvp.Key, ExpectedStatus = "UNCHANGED", Sample = sample });
+            }
+
             if (replayItems.Count == 0)
                 return;
-
-            Console.WriteLine($"Replaying {replayItems.Count} issues using {Environment.ProcessorCount} cpu cores...");
 
             // Warm up cloners in case test phase didn't already
             if (originalDataModel != null)
@@ -554,11 +617,6 @@ namespace Peach.LLM.Validations.Mutator
 
         static ReplayResult ReplaySingleIssue(string mutatorName, string expectedStatus, TestLogInfo sample)
         {
-            lock (consoleLock)
-            {
-                WriteColored($"[REPLAY] Starting replay for {mutatorName} ({expectedStatus})\n", ConsoleColor.Cyan);
-            }
-
             var result = new ReplayResult
             {
                 Reproduced = false,
@@ -594,7 +652,7 @@ namespace Peach.LLM.Validations.Mutator
                 return result;
             }
 
-            var tempRoot = Path.Combine(Path.GetTempPath(), "peach-mutator-replay");
+            var tempRoot = Path.Combine(Path.GetTempPath(), "peach-mutator-replay", expectedStatus.ToLowerInvariant());
             Directory.CreateDirectory(tempRoot);
 
             var attempts = Math.Max(replayMaxAttempts, testIterations);
@@ -602,14 +660,6 @@ namespace Peach.LLM.Validations.Mutator
             for (int i = 1; i <= attempts; i++)
             {
                 result.Attempts = i;
-
-                if (i % 10 == 1 || i <= 3)
-                {
-                    lock (consoleLock)
-                    {
-                        WriteColored($"[REPLAY] Attempt {i}/{attempts} for {mutatorName}\n", ConsoleColor.Cyan);
-                    }
-                }
 
                 var rootClone = ObjectCopier.Clone(replayRoot) as DM;
                 rootClone.dom = dom;
@@ -627,10 +677,6 @@ namespace Peach.LLM.Validations.Mutator
                     {
                         result.Reproduced = true;
                         result.ReplayMessage = "Replay reproduced mutator creation error.";
-                        lock (consoleLock)
-                        {
-                            WriteColored($"[REPLAY] Reproduced ERROR for {mutatorName} at attempt {i}\n", ConsoleColor.Green);
-                        }
                         return result;
                     }
 
@@ -639,9 +685,14 @@ namespace Peach.LLM.Validations.Mutator
 
                 mutator.context = new MockStrategy();
                 BitwiseStream v = null;
+                byte[] originalBytes;
+                long originalLengthBits;
 
                 try
                 {
+                    var originalValue = rootClone.Value;
+                    originalLengthBits = originalValue.LengthBits;
+                    originalBytes = ReadSerializedBytes(originalValue);
                     mutator.randomMutation(elem);
                     v = rootClone.Value;
                 }
@@ -655,10 +706,6 @@ namespace Peach.LLM.Validations.Mutator
                         result.Reproduced = true;
                         result.MutatedFilePath = mutatedFile;
                         result.ReplayMessage = string.Format("Replay reproduced mutation error: {0}", ex.Message);
-                        lock (consoleLock)
-                        {
-                            WriteColored($"[REPLAY] Reproduced FAIL for {mutatorName} at attempt {i}\n", ConsoleColor.Green);
-                        }
                         FillCrackDetails(result, sample.DataFile, mutatedFile);
                         return result;
                     }
@@ -669,12 +716,20 @@ namespace Peach.LLM.Validations.Mutator
                 var mutatedPath = BuildReplayTempFilePath(tempRoot, mutatorName, sample.DataFile, i);
                 TryWriteMutatedFile(v, mutatedPath);
 
-                var cracker = new DataCracker();
                 try
                 {
                     var dmClone = ObjectCopier.Clone(originalDataModel);
                     dmClone.dom = dom;
-                    cracker.CrackData(dmClone, new BitStream(v));
+                    CrackFully(dmClone, v);
+                    if (expectedStatus == "UNCHANGED" && v.LengthBits == originalLengthBits
+                        && originalBytes.SequenceEqual(ReadSerializedBytes(v)))
+                    {
+                        result.Reproduced = true;
+                        result.MutatedFilePath = mutatedPath;
+                        result.ReplayMessage = "Replay reproduced unchanged serialized packet.";
+                        FillCrackDetails(result, sample.DataFile, mutatedPath);
+                        return result;
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -683,25 +738,9 @@ namespace Peach.LLM.Validations.Mutator
                         result.Reproduced = true;
                         result.MutatedFilePath = mutatedPath;
                         result.ReplayMessage = string.Format("Replay reproduced re-crack failure: {0}", ex.Message);
-                        lock (consoleLock)
-                        {
-                            WriteColored($"[REPLAY] Reproduced FAIL for {mutatorName} at attempt {i}\n", ConsoleColor.Green);
-                        }
                         FillCrackDetails(result, sample.DataFile, mutatedPath);
                         return result;
                     }
-                }
-            }
-
-            lock (consoleLock)
-            {
-                if (result.Reproduced)
-                {
-                    WriteColored($"[REPLAY] REPRODUCED {mutatorName} ({expectedStatus}) in {result.Attempts} attempts\n", ConsoleColor.Green);
-                }
-                else
-                {
-                    WriteColored($"[REPLAY] FAILED to reproduce {mutatorName} ({expectedStatus}) after {result.Attempts} attempts\n", ConsoleColor.Yellow);
                 }
             }
 
@@ -904,7 +943,6 @@ namespace Peach.LLM.Validations.Mutator
 
             dom = parser.asParser(parserArgs, pitFile);
 
-            Console.WriteLine("DOM parsed successfully");
 
             if (!dom.dataModels.Contains(modelName))
             {

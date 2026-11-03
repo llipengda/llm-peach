@@ -12,39 +12,90 @@ namespace Peach.LLM.Core;
 
 public static class Extensions
 {
-    private static readonly char[] InvalidPathCharacters = ['[', ']', '/', '\\'];
+    /// <summary>
+    /// Sets the mutated value from an unwrapped CLR value. Byte arrays and
+    /// BitwiseStreams replace the raw encoding and enable TypeTransform;
+    /// scalar values clear TypeTransform and use the element's normal encoding.
+    /// Other mutation overrides are preserved. Relations and fixups still apply
+    /// unless separately overridden by the caller.
+    /// </summary>
+    /// <remarks>
+    /// Supports integral types, enums, bool, float/double, char, string, byte[]
+    /// and BitwiseStream. Non-null nullable values use their underlying type.
+    /// Null and unsupported values are rejected before changing the element.
+    /// This method does not validate protocol constraints or initialize siblings.
+    /// </remarks>
+    public static void SetValue<T>(this DataElement obj, T value)
+    {
+        ArgumentNullException.ThrowIfNull(obj);
+        ArgumentNullException.ThrowIfNull(value);
+
+        var variant = MutationValue(value);
+        var flags = obj.mutationFlags & ~MutateOverride.TypeTransform;
+        if (variant.GetVariantType() == Variant.VariantType.BitStream)
+            flags |= MutateOverride.TypeTransform;
+
+        obj.mutationFlags = flags;
+        // The setter invalidates the element and its ancestors after the flags
+        // and value have both been updated, including previously cached output.
+        obj.MutatedValue = variant;
+    }
+
+    private static Variant MutationValue(object value)
+    {
+        return value switch
+        {
+            BitwiseStream stream => new Variant(stream),
+            byte[] bytes => new Variant(bytes),
+            string text => new Variant(text),
+            char character => new Variant(character.ToString()),
+            bool boolean => new Variant(boolean),
+            sbyte number => new Variant((int)number),
+            byte number => new Variant((int)number),
+            short number => new Variant((int)number),
+            ushort number => new Variant((int)number),
+            int number => new Variant(number),
+            uint number => new Variant((ulong)number),
+            long number => new Variant(number),
+            ulong number => new Variant(number),
+            float number => new Variant((double)number),
+            double number => new Variant(number),
+            Enum enumeration => MutationValue(Convert.ChangeType(enumeration,
+                Enum.GetUnderlyingType(enumeration.GetType()), CultureInfo.InvariantCulture)),
+            _ => throw new NotSupportedException($"Cannot set a DataElement value from {value.GetType().FullName}.")
+        };
+    }
 
     /// <summary>
     /// Matches a rooted DSL path. items[] matches expanded items_0,
     /// items_1, etc. beneath the items Array, including nested arrays.
+    /// All Optional ancestors must exist. The target's own presence is not
+    /// checked, so an absent Optional can still be selected by an Add mutator.
     /// Null elements and invalid paths return false. No regex is used.
     /// </summary>
     public static bool MatchesPath(this DataElement obj, string path)
     {
-        if (obj is null || string.IsNullOrEmpty(path))
+        if (obj is null || !DslPath.TryParse(path, out var parts))
             return false;
 
-        var parts = path.Split('.');
+        for (var ancestor = obj.parent; ancestor is not null; ancestor = ancestor.parent)
+            if (ancestor is Peach.LLM.Core.Dom.Optional optional && !optional.Exists)
+                return false;
+
         for (int i = parts.Length - 1; i >= 0; --i)
         {
             var part = parts[i];
-            var item = part.EndsWith("[]", StringComparison.Ordinal);
-            var name = item ? part[..^2] : part;
-            if (name.Length == 0 || name.IndexOfAny(InvalidPathCharacters) >= 0 || obj is null)
+            if (obj is null)
                 return false;
 
-            if (item)
+            if (part.IsItem)
             {
-                if (i == 0 || obj.parent is not Peach.Core.Dom.Array || obj.Name is null ||
-                    !obj.Name.StartsWith(name + "_", StringComparison.Ordinal) || obj.Name.Length <= name.Length + 1)
+                if (obj.parent is not Peach.Core.Dom.Array array || !DslPath.IsArrayItem(obj, array, part.Name))
                     return false;
-                for (int digit = name.Length + 1; digit < obj.Name.Length; ++digit)
-                    if (obj.Name[digit] is < '0' or > '9')
-                        return false;
                 obj = obj.parent;
             }
 
-            if (!string.Equals(obj.Name, name, StringComparison.Ordinal))
+            if (!string.Equals(obj.Name, part.Name, StringComparison.Ordinal))
                 return false;
             obj = obj.parent;
         }

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using NUnit.Framework;
 using Peach.Core;
 using Peach.Core.Dom;
+using Peach.Core.IO;
 using Peach.LLM.Core;
 using Peach.LLM.Core.Dom.Actions;
 using Peach.LLM.Core.Fixups;
@@ -58,6 +59,16 @@ namespace Peach.LLM.Test.MutationStrategies
         {
             public FailingLlm(DataElement element) : base(element) { }
             protected override void PerformMutation(DataElement element) { throw new InvalidOperationException("test failure"); }
+        }
+
+        private class InvalidLengthLlm : LLMMutator
+        {
+            public InvalidLengthLlm(DataElement element) : base(element) { }
+            protected override void PerformMutation(DataElement element)
+            {
+                // Without TypeTransform, Number must validate this encoded value.
+                element.MutatedValue = new Variant(new BitStream(new byte[0]));
+            }
         }
 
         private class TrackingFixup : LLMFixup
@@ -213,6 +224,77 @@ namespace Peach.LLM.Test.MutationStrategies
             Assert.That(target.Get<int>(), Is.EqualTo(2));
             Assert.That(publisher.Packets, Is.Empty);
             Assert.That(TwoPhaseRandomStrategy.GetCurrentPhaseName(), Is.Null);
+        }
+
+        [TestCase(true, false)]
+        [TestCase(false, false)]
+        [TestCase(true, true)]
+        [TestCase(false, true)]
+        public void InvalidNumberLengthInWatcherSkipsIterationAndAllowsNextIteration(bool llmPhase, bool afterMutation)
+        {
+            strategy.TwoPhaseMutation = true;
+            Initialize();
+            var action = CreateAction(out var target);
+            strategy.Select(action, target, new LlmIncrement(target), new Increment(target));
+            PeachException original = null;
+            var failed = false;
+            System.Action<Mutator> readValue = mutator =>
+            {
+                if (failed || (mutator is LLMMutator) != llmPhase)
+                    return;
+                failed = true;
+                // Trigger the real Number.SanitizeStream exception while a watcher reads a value.
+                var number = new Number("byte_length") { length = 16 };
+                try { number.DefaultValue = new Variant(new BitStream(new byte[] { 1 })); }
+                catch (PeachException ex) { original = ex; throw; }
+            };
+            if (afterMutation)
+                context.DataMutationFinished += (_, data, element, mutator, success) => readValue(mutator);
+            else
+                context.DataMutating += (_, data, element, mutator) => readValue(mutator);
+
+            var error = Assert.Throws<SoftException>(() => strategy.Mutate(action));
+            Assert.That(original, Is.Not.Null);
+            Assert.That(error.InnerException, Is.SameAs(original));
+            Assert.That(TwoPhaseRandomStrategy.GetCurrentPhaseName(), Is.Null);
+            if (llmPhase)
+                Assert.That(publisher.Packets, Is.Empty);
+
+            strategy.Iteration = 2;
+            var previousValue = target.Get<int>();
+            Assert.DoesNotThrow(() => strategy.Mutate(action));
+            Assert.That(target.Get<int>(), Is.EqualTo(previousValue + 11));
+        }
+
+        [Test]
+        public void InvalidNumberLengthDuringFirstPhaseSerializationSkipsSecondPhase()
+        {
+            strategy.TwoPhaseMutation = true;
+            Initialize();
+            var action = CreateAction(out var target);
+            var seen = new List<Type>();
+            context.DataMutating += (_, data, element, mutator) => seen.Add(mutator.GetType());
+            strategy.Select(action, target, new InvalidLengthLlm(target), new Increment(target));
+
+            var error = Assert.Throws<SoftException>(() => strategy.Mutate(action));
+            Assert.That(error.InnerException, Is.TypeOf<PeachException>());
+            Assert.That(error.InnerException.Message, Does.Contain("incorrect length"));
+            Assert.That(seen, Is.EqualTo(new[] { typeof(InvalidLengthLlm) }));
+            Assert.That(publisher.Packets, Is.Empty);
+            Assert.That(TwoPhaseRandomStrategy.GetCurrentPhaseName(), Is.Null);
+        }
+
+        [Test]
+        public void UnrelatedWatcherErrorsAreNotConvertedToSkippedIterations()
+        {
+            strategy.TwoPhaseMutation = true;
+            Initialize();
+            var action = CreateAction(out var target);
+            strategy.Select(action, target, new LlmIncrement(target));
+            var original = new PeachException("unrelated error");
+            context.DataMutating += (_, data, element, mutator) => { throw original; };
+
+            Assert.That(Assert.Throws<PeachException>(() => strategy.Mutate(action)), Is.SameAs(original));
         }
 
         [Test]
