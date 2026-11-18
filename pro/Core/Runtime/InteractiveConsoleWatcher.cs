@@ -188,8 +188,19 @@ namespace Peach.Pro.Core.Runtime
 		{
 			var currentLineCursor = Console.CursorTop;
 			var currentColumn = Console.CursorLeft;
-			Console.Write(new string(' ', Console.WindowWidth - Console.CursorLeft));
+			if (!WriteLinePadding(currentColumn))
+				return;
 			Console.SetCursorPosition(currentColumn, currentLineCursor);
+		}
+
+		static bool WriteLinePadding(int column)
+		{
+			var width = Console.WindowWidth;
+			if (column < 0 || column >= width)
+				return false;
+
+			Console.Write(new string(' ', width - column));
+			return true;
 		}
 
 		void RefreshIterationAndStatus()
@@ -391,7 +402,7 @@ namespace Peach.Pro.Core.Runtime
 			Console.SetCursorPosition(4, 6);
 			DisplayStaticText("Status: ");
 			Console.Write(_status);
-			Console.Write(new string(' ', Console.WindowWidth - Console.CursorLeft));
+			WriteLinePadding(Console.CursorLeft);
 		}
 
 		public static void WriteInfoMark()
