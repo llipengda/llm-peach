@@ -531,6 +531,8 @@ namespace Peach.Core.Cracker
 				logger.Trace("{0} {1}", elem.debugName, data.Progress);
 
 				var pos = handleNodeBegin(elem, data);
+				if (XmlContext != null && (elem.analyzer != null || elem.transformer != null))
+					throw new CrackingFailure("Unsupported analyzer or transformer inside XML.", elem, data);
 
 				if (elem.transformer != null)
 				{
@@ -555,13 +557,18 @@ namespace Peach.Core.Cracker
 					handleCrack(elem, data, pos.size);
 				}
 
-				if (elem.constraint != null)
-					handleConstraint(elem, data);
+				CheckConstraint(elem, data);
 
 				if (elem.analyzer != null)
 					_elementsWithAnalyzer.Add(elem);
 
 				handleNodeEnd(elem, data, pos);
+			}
+			catch (CrackingFailure ex) when (XmlContext != null && elem is Dom.String && _sizedElements.ContainsKey(elem))
+			{
+				var failure = XmlContext.TextFailure((Dom.String)elem, _sizedElements[elem], data, ex);
+				handleException(elem, data, failure);
+				throw failure;
 			}
 			catch (Exception e)
 			{
@@ -793,6 +800,18 @@ namespace Peach.Core.Cracker
 
 			_lastError = e;
 
+			var failurePosition = data.PositionBits;
+			if (XmlContext != null || elem is XmlElement)
+			{
+				if (e.Data[typeof(XmlCrackingContext)] is long origin)
+					failurePosition = origin;
+				else if (XmlContext != null && _sizedElements.TryGetValue(elem, out var failed))
+				{
+					failurePosition = failed.begin;
+					e.Data[typeof(XmlCrackingContext)] = failurePosition;
+				}
+			}
+
 			var items = _sizedElements.Where(x => x.Key.isChildOf(elem)).Select(x => x.Key).ToList();
 
 			foreach (var item in items)
@@ -805,11 +824,22 @@ namespace Peach.Core.Cracker
 			foreach (var item in items)
 				_elementsWithAnalyzer.Remove(item);
 
-			OnExceptionHandleNodeEvent(elem, data.PositionBits, data, e);
+			OnExceptionHandleNodeEvent(elem, failurePosition, data, e);
 		}
 
-		void handleConstraint(DataElement element, BitStream data)
+		public XmlCrackingContext XmlContext { get; internal set; }
+
+		internal void ForgetXmlChildren(DataElement parent)
 		{
+			foreach (var field in _sizedElements.Keys.Where(x => x.isChildOf(parent)).ToList())
+				_sizedElements.Remove(field);
+		}
+
+		internal void CheckConstraint(DataElement element, BitStream data)
+		{
+			if (element.constraint == null)
+				return;
+
 			var scope = new Dictionary<string, object>();
 			scope["element"] = element;
 			scope["self"] = element;
@@ -840,8 +870,19 @@ namespace Peach.Core.Cracker
 				throw new CrackingFailure("Constraint failed [{0}].".Fmt(element.constraint), element, data);
 		}
 
+		string Progress(DataElement elem, BitStream data, Position source)
+		{
+			if (source == null && !(elem is XmlElement))
+				return data.Progress;
+			// A document in a sized Block starts in a slice of the input.
+			var start = source?.begin ?? data.PositionBits + getDataOffset();
+			var total = _dataStack[_dataStack.Count - 1].LengthBits;
+			return "Bytes: {0}/{1}, Bits: {2}/{3}".Fmt(start / 8, total / 8, start, total);
+		}
+
 		SizedPosition handleNodeBegin(DataElement elem, BitStream data)
 		{
+			var source = XmlContext?.Locate(elem);
 			try
 			{
 				handleOffsetRelation(elem, data);
@@ -856,14 +897,15 @@ namespace Peach.Core.Cracker
 
 				if (Logger.IsDebugEnabled)
 				{
+					var progress = Progress(elem, data, source);
 					if (elem is DataElementContainer)
 					{
-						Logger.Debug("{0}-+ {1} '{2}', {3}", _logPrefix, elem.elementType, elem.Name, data.Progress);
+						Logger.Debug("{0}-+ {1} '{2}', {3}", _logPrefix, elem.elementType, elem.Name, progress);
 						_logPrefix.Append(" |");
 					}
 					else
 					{
-						Logger.Debug("{0}-- {1} '{2}', {3}", _logPrefix, elem.elementType, elem.Name, data.Progress);
+						Logger.Debug("{0}-- {1} '{2}', {3}", _logPrefix, elem.elementType, elem.Name, progress);
 						_logPrefix.Append("  ");
 					}
 				}
@@ -873,7 +915,8 @@ namespace Peach.Core.Cracker
 
 			logger.Trace("getSize: -----> {0}", elem.debugName);
 
-			var size = GetSize(elem, data);
+			var size = XmlContext == null ? GetSize(elem, data) :
+				new ElementSize { Unknown = true, Reason = () => "XML node" };
 
 			logger.Trace("getSize: <----- {0} {1}", elem.debugName, size);
 
@@ -881,7 +924,8 @@ namespace Peach.Core.Cracker
 
 			var pos = new SizedPosition
 			{
-				begin = data.PositionBits + getDataOffset(),
+				begin = source?.begin ?? data.PositionBits + getDataOffset(),
+				end = source?.end ?? 0,
 				size = size.Unknown ? (long?)null : size.Size,
 			};
 
@@ -917,7 +961,10 @@ namespace Peach.Core.Cracker
 			}
 
 			// Mark the end position of this element
-			pos.end = data.PositionBits + getDataOffset();
+			if (XmlContext == null)
+				pos.end = data.PositionBits + getDataOffset();
+			else
+				XmlContext.FinishPosition(this, elem, pos);
 
 			OnExitHandleNodeEvent(elem, pos.end, data);
 
@@ -935,7 +982,10 @@ namespace Peach.Core.Cracker
 			logger.Trace("Crack: {0} Size: {1}, {2}", elem.debugName,
 				size.HasValue ? size.ToString() : "<null>", data.Progress);
 
-			elem.Crack(this, data, size);
+			if (XmlContext != null && elem is Dom.String text)
+				XmlContext.ReadText(this, text, data);
+			else
+				elem.Crack(this, data, size);
 		}
 
 		#endregion
@@ -1216,8 +1266,8 @@ namespace Peach.Core.Cracker
 				return null;
 			}
 
-			// Elements with transformers require a size
-			if (cont.transformer != null)
+			// XML markup and transformed containers cannot be sized from child lengths
+			if (cont is XmlElement || cont.transformer != null)
 			{
 				logger.Trace("scan: {0} -> Offset: {1}, Unsized transformer", elem.debugName, pos);
 				return null;
@@ -1403,7 +1453,7 @@ namespace Peach.Core.Cracker
 			// 3nd priority, last unsized element
 			if (ret.HasValue)
 			{
-				if (ret.Value && (pos != 0 || !(elem is DataElementContainer)))
+				if (ret.Value && (pos != 0 || elem is XmlElement || !(elem is DataElementContainer)))
 				{
 					return new ElementSize
 					{

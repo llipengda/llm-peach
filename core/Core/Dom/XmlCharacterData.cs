@@ -38,6 +38,14 @@ namespace Peach.Core.Dom
 		{
 		}
 
+		public override void Crack(Cracker.DataCracker context, IO.BitStream data, long? size)
+		{
+			if (context.XmlContext == null)
+				base.Crack(context, data, size);
+			else
+				context.XmlContext.ReadScalar(context, this, data);
+		}
+
 		public static DataElement PitParser(PitParser context, XmlNode node, DataElementContainer parent)
 		{
 			if (node.Name != "XmlCharacterData")

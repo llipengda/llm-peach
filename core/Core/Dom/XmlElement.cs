@@ -33,7 +33,7 @@ namespace Peach.Core.Dom
 	[Parameter("maxOccurs", typeof(int), "Maximum occurances", "1")]
 	[Parameter("occurs", typeof(int), "Actual occurances", "1")]
 	[Serializable]
-	public class XmlElement : DataElementContainer
+	public partial class XmlElement : DataElementContainer
 	{
 		protected static NLog.Logger logger = LogManager.GetCurrentClassLogger();
 
@@ -158,7 +158,7 @@ namespace Peach.Core.Dom
 			var node = doc.CreateElement(elementName, ns);
 			parent.AppendChild(node);
 
-			foreach (var childElem in this)
+			foreach (var childElem in XmlFields(this))
 			{
 				var child = ResolveChoices(childElem);
 
@@ -206,6 +206,8 @@ namespace Peach.Core.Dom
 
 		protected override Variant GenerateDefaultValue()
 		{
+			if (Layout != null)
+				return new Variant(RenderXml());
 			var enc = "utf-8";
 			var doc = new XmlDocument();
 
@@ -213,7 +215,7 @@ namespace Peach.Core.Dom
 			{
 				var decl = doc.CreateXmlDeclaration(version, encoding, standalone);
 				doc.AppendChild(decl);
-				enc = encoding ?? enc;
+				if (!string.IsNullOrEmpty(encoding)) enc = encoding;
 			}
 
 			GenXmlNode(doc, doc);
@@ -233,6 +235,8 @@ namespace Peach.Core.Dom
 		{
 			if (mutationFlags.HasFlag(MutateOverride.TypeTransform))
 				return MutatedValue;
+			if (Layout != null)
+				return new Variant(new BitStream(System.Text.Encoding.UTF8.GetBytes(RenderXml())));
 
 			var enc = "utf-8";
 			var doc = new XmlDocument();
@@ -241,7 +245,7 @@ namespace Peach.Core.Dom
 			{
 				var decl = doc.CreateXmlDeclaration(version, encoding, standalone);
 				doc.AppendChild(decl);
-				enc = encoding ?? enc;
+				if (!string.IsNullOrEmpty(encoding)) enc = encoding;
 			}
 
 			GenXmlNode(doc, doc);

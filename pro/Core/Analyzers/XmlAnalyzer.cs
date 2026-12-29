@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
 using System.Xml;
-using System.Xml.Schema;
 using Peach.Core;
 using Peach.Core.Cracker;
 using Peach.Core.Dom;
@@ -89,14 +88,7 @@ namespace Peach.Pro.Core.Analyzers
 					if (stream.Length == 0)
 						return;
 
-					var rdr = XmlReader.Create(stream, new XmlReaderSettings
-					{
-						DtdProcessing = DtdProcessing.Ignore,
-						ValidationFlags = XmlSchemaValidationFlags.None,
-						XmlResolver = null,
-					});
-
-					doc.Load(rdr);
+					doc = XmlDocumentReader.Load(stream, ignoreDtd: true);
 				}
 				catch
 				{

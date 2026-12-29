@@ -87,11 +87,16 @@ namespace Peach.LLM.Validations.DataModel
             {
                 dm = ObjectCopier.Clone(dataModel);
                 dm.dom = dataModel.dom;
-                new DataCracker().CrackData(dm, new BitStream(fileBytes));
+                using var input = new BitStream(fileBytes);
+                new DataCracker().CrackData(dm, input);
+                if (input.PositionBits != input.LengthBits)
+                    throw new PeachException($"Consumed {input.PositionBits} of {input.LengthBits} input bits.");
             }
             catch (Exception e)
             {
                 Console.WriteLine($"[{_count:000}/{_total:000}][FAIL] {name}");
+                if (e is CrackingFailure failure && failure.ShortMessage.StartsWith("XML line ", StringComparison.Ordinal))
+                    Console.WriteLine("  " + failure.ShortMessage);
                 Logger.Info($"Failed to parse file '{name}': {e.Message}");
                 Logger.Info($"Bytes: \n{BytesToHex(fileBytes)}");
                 return;

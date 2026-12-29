@@ -195,6 +195,7 @@ namespace Peach.Core.Dom
 			// Try our cache (if any) first.
 			foreach (var item in _choiceCache)
 			{
+				if (context.XmlContext != null) break;
 				if (TokenCheck(sizedData, item.Value, startPosition))
 				{
 					var child = choiceElements[item.Key].Clone();
@@ -234,13 +235,22 @@ namespace Peach.Core.Dom
 				}
 			}
 
-			// Now try it the slow way
-			foreach (DataElement item in choiceElements)
+			// XML choices consume nodes, so binary token offsets do not apply.
+			var xml = context.XmlContext;
+			var checkpoint = xml?.Save();
+			int index = -1;
+			int first = xml?.FirstBranch() ?? 0;
+			// Record replay indices in the filtered list so an unrelated QName
+			// cannot trigger another pass over the whole enclosing element.
+			IList<DataElement> candidates = xml == null ? choiceElements : xml.Candidates(this, data);
+			foreach (DataElement item in candidates)
 			{
 				// Skip any cache entries, already tried them
 				// Except if our cache choice failed to parse. Then 
 				// try all options except the one we already tried.
-				if (isTryAfterFailure == null && _choiceCache.ContainsKey(item.Name))
+				if (++index < first)
+					continue;
+				if (xml == null && isTryAfterFailure == null && _choiceCache.ContainsKey(item.Name))
 					continue;
 
 				if (isTryAfterFailure == item.Name)
@@ -257,6 +267,7 @@ namespace Peach.Core.Dom
 				try
 				{
 
+					xml?.Branch(index, candidates.Count);
 					logger.Trace("handleChoice: Trying child: {0}", child.debugName);
 
 					sizedData.SeekBits(startPosition, System.IO.SeekOrigin.Begin);
@@ -268,6 +279,7 @@ namespace Peach.Core.Dom
 				}
 				catch (CrackingFailure)
 				{
+					xml?.Restore(checkpoint);
 					logger.Trace("handleChoice: Failed to crack child: {0}", child.debugName);
 				}
 				catch (Exception ex)

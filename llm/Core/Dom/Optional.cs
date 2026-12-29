@@ -28,7 +28,7 @@ namespace Peach.LLM.Core.Dom
 	[Parameter("maxOccurs", typeof(int), "Maximum occurrences", "1")]
 	[Parameter("occurs", typeof(int), "Actual occurrences", "0")]
 	[Serializable]
-	public class Optional : Block
+	public class Optional : Block, IXmlContentProvider
 	{
 		private static readonly NLog.Logger logger = LogManager.GetCurrentClassLogger();
 
@@ -258,8 +258,29 @@ namespace Peach.LLM.Core.Dom
 		/// Crack the optional element and its children based on expression condition
 		/// Follows the same pattern as DataElementContainer.Crack()
 		/// </summary>
+		public bool IncludeXmlContent => Exists;
+
 		public override void Crack(DataCracker context, BitStream data, long? size)
 		{
+			if (context.XmlContext != null)
+			{
+				_isCracking = true;
+				try
+				{
+					if (string.IsNullOrWhiteSpace(Expression))
+						Exists = context.XmlContext.TryOptional(context, this, data);
+					else
+					{
+						_refElement = null;
+						Exists = EvaluateCondition();
+						if (Exists)
+							base.Crack(context, data, null);
+					}
+				}
+				finally { _isCracking = false; }
+				return;
+			}
+
 			BitStream sizedData = ReadSizedData(data, size);
 			long startPosition = data.PositionBits;
 

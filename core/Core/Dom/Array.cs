@@ -207,8 +207,12 @@ namespace Peach.Core.Dom
 				logger.Trace("Crack: ======================");
 				logger.Trace("Crack: {0} Trying #{1}", OriginalElement.debugName, i + 1);
 
+				var xml = context.XmlContext;
+				var checkpoint = xml?.Save();
 				long pos = sizedData.PositionBits;
-				if (pos == sizedData.LengthBits)
+				if (xml != null && i >= min && !xml.TryMore())
+					break;
+				if (xml == null && pos == sizedData.LengthBits)
 				{
 					logger.Trace("Crack: Consumed all bytes. {0}", sizedData.Progress);
 					break;
@@ -222,7 +226,9 @@ namespace Peach.Core.Dom
 					context.CrackData(clone, sizedData);
 
 					// If we used 0 bytes and met the minimum, we are done
-					if (pos == sizedData.PositionBits && i == min)
+					if (xml != null && !xml.Advanced(checkpoint))
+						throw new CrackingFailure("Repeated XML field consumed no nodes.", clone, data);
+					if (xml == null && pos == sizedData.PositionBits && i == min)
 					{
 						RemoveAt(clone.parent.IndexOf(clone));
 						break;
@@ -230,6 +236,7 @@ namespace Peach.Core.Dom
 				}
 				catch (CrackingFailure ex)
 				{
+					xml?.Restore(checkpoint);
 					logger.Trace("Crack: {0} Failed on #{1}", debugName, i + 1);
 
 					// If we couldn't satisfy the minimum propigate failure
